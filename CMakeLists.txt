@@ -42,6 +42,10 @@ endif()
 
 if(STRIX_VIRTUAL_KV_BUILD_TESTS)
     enable_testing()
+    add_executable(kv_slot_allocator_tests tests/kv_slot_allocator_tests.cpp)
+    target_link_libraries(kv_slot_allocator_tests PRIVATE strix_virtual_kv)
+    add_test(NAME kv_slot_allocator_tests COMMAND kv_slot_allocator_tests)
+
     add_executable(kv_tier_extent_io_tests tests/kv_tier_extent_io_tests.cpp)
     target_link_libraries(kv_tier_extent_io_tests PRIVATE strix_virtual_kv)
     add_test(NAME kv_tier_extent_io_tests COMMAND kv_tier_extent_io_tests)

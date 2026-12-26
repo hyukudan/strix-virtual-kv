@@ -1,6 +1,6 @@
 # Virtualized Sparse KV Architecture
 
-> **Status:** Design specification (pending Phase-0 trace gate and PR 1–4 implementation). No new throughput or 1M-context qualification receipts are claimed yet.
+> **Status:** Design specification (pending Phase-0 trace gate and full integration). No new throughput or 1M-context qualification receipts are claimed yet.
 
 On models with native sparse block selection (`QSA` / `DSA`), the **selection index** is tiny (`0.64–0.77 GiB` at `1,048,576` tokens) while the **historical KV / latent payload** dominates memory (`13.5–20.0 GiB` per session in native BF16). Keeping the selection index 100% GPU-resident and demand-paging sealed historical KV payload through a unified async storage layer delivers **`~1.04–1.05 GiB` resident device memory at 1M tokens** with **bitwise-exact (`--profile exact`) output**.
 
@@ -106,3 +106,13 @@ Reject any implementation or preset that:
 - Scans historical index files from NVMe on decode steps or freezes stale working sets across steps.
 - Introduces a second attention kernel family, breaks graph replay on L1 hits, or hides allocations outside `KvCapacity`.
 - Ships lossy compression without passing `tools/strix-gate/gate_v2.py` (`>= 800` rows/class) on the exact same execution path used for throughput claims.
+
+## Online L1 allocation and synthetic replay
+
+`KvSlotAllocator::update` takes one nonincreasing miss-count curve per layer (misses per step for capacities 0 through max). It smooths observations with exponential retention. A shift signal in [0,1] scales retention and hysteresis by one minus the signal. A full shift immediately uses only fresh evidence.
+
+Starting at layer minima, bounded dynamic programming maximizes summed marginal savings weighted by bytes per miss, less a byte penalty per moved slot. This handles uneven returns. For L layers, R remaining slots and maximum layer slack D, updates take O(L(R+1)(min(D,R)+1)) time with preallocated decision tables and curve storage. Apply quotas at a safe retirement boundary. Every selected block still participates in the original order.
+
+Run `kv_tier_trace_bench --synthetic [STEPS]` for a seeded trace with eight distinct selections per layer from recent, topical and historical blocks (128 tokens per block). Both policies start at 32 slots per layer across 12 layers. Shadow LRU reuse distances yield fresh curves every 16 steps for subsequent decisions (4–96 slots per layer). The first complete window after the midpoint topic switch signals a full shift.
+
+Each L1 miss probes a 256-entry per-layer L2 LRU. Immutable L3 backs all blocks. Count each link traversal once, including both hops on cold reads. Modeled step P99 includes cold start and sums serialized L3 reads (70 µs plus transfer at 6 GB/s) and L1 fills (0.5 µs plus transfer at 24 GB/s). It excludes compute and allocator overhead. These are simulation assumptions, not hardware measurements.
