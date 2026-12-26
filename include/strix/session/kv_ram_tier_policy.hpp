@@ -3,11 +3,10 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
+#include <array>
 #include <limits>
 #include <span>
 #include <stdexcept>
-#include <tuple>
 #include <vector>
 
 namespace strix::session {
@@ -39,11 +38,42 @@ class KvRamTierPolicy {
     static constexpr Id none = UINT32_MAX;
     struct Record {
         Id slot = none;
+        Id next = none, prev = none;
+        bool durable = false, referenced = false;
         Id heat = 0;
         std::uint64_t last = 0;
     };
     std::vector<Record> records_;
-    std::vector<Id> owners_;
+    // Separate circular CLOCK lists give clean pages priority without
+    // searching through dirty pages. Each hit buys one second chance.
+    std::array<Id, 2> hand_{none, none};
+    Id capacity_;
+    void unlink(Id id) {
+        auto& r = records_[id];
+        auto& hand = hand_[r.durable];
+        if (hand == id) hand = r.next == id ? none : r.next;
+        records_[r.prev].next = r.next;
+        records_[r.next].prev = r.prev;
+    }
+    void link(Id id) {
+        auto& r = records_[id];
+        auto& hand = hand_[r.durable];
+        if (hand == none) hand = id;
+        r.next = hand;
+        r.prev = hand == id ? id : records_[hand].prev;
+        records_[r.prev].next = records_[hand].prev = id;
+    }
+    Id candidate(auto pinned) {
+        auto& hand = hand_[hand_[1] != none];
+        // Bound soft pin preference even when every prefix is shared.
+        for (unsigned skips = 0;;) {
+            const Id id = hand;
+            auto& r = records_[id];
+            hand = r.next;
+            if (r.referenced) r.referenced = false;
+            else if (skips++ >= 8 || !pinned(id) || hand == id) return id;
+        }
+    }
     std::vector<Id> free_;
     std::span<std::byte> host_;
     Id width_;
@@ -55,15 +85,15 @@ class KvRamTierPolicy {
         return host_.subspan(std::size_t(index) * width_, width_);
     }
 
-    // One half-life per cache sweep. Recency breaks ties after decay.
+    // One half-life per cache sweep. Used only for reload admission.
     Id heat(const Record& r) const {
-        const auto age = (tick_ - r.last) / owners_.size();
+        const auto age = (tick_ - r.last) / capacity_;
         return age >= 32 ? 0 : r.heat >> age;
     }
 
 public:
     KvRamTierPolicy(Id blocks, Id width, Id slots, bool uma, std::span<std::byte> host)
-        : records_(slots ? blocks : 0), owners_(slots, none), host_(host),
+        : records_(slots ? blocks : 0), capacity_(slots), host_(host),
           width_(width), uma_(uma) {
         if (!width || slots > blocks || (uma && slots) || host.size() != std::uint64_t(width) * slots)
             throw std::invalid_argument("invalid KV RAM geometry");
@@ -74,11 +104,13 @@ public:
     const KvRamStats& stats() const { return stats_; }
     void skip_speculative() { ++stats_.skipped_speculative; }
 
+    Id host_slot(Id id) const { return capacity_ ? records_.at(id).slot : none; }
+
     void discard(Id id) {
-        if (owners_.empty()) return;
+        if (!capacity_) return;
         auto& r = records_.at(id);
         if (r.slot != none) {
-            owners_[r.slot] = none;
+            unlink(id);
             free_.push_back(r.slot);
         }
         r = {};
@@ -91,13 +123,14 @@ public:
             return false;
         }
         ++tick_;
-        if (owners_.empty() || records_.at(id).slot == none) {
+        if (!capacity_ || records_.at(id).slot == none) {
             ++stats_.l2_misses;
             return false;
         }
         auto& r = records_[id];
         r.heat = std::min(heat(r), 255U) + 1;
         r.last = tick_;
+        r.referenced = true;
         std::ranges::copy(slot(r.slot), dst.begin());
         ++stats_.l2_hits;
         return true;
@@ -105,16 +138,17 @@ public:
 
     // Reloads already have durable backing. A single miss cannot displace
     // a warmer resident, but repeated demand accumulates admission credit.
-    void admit(Id id, std::span<const std::byte> data, bool reload,
+    Id admit(Id id, std::span<const std::byte> data, bool reload,
                auto pinned, auto write) {
         if (data.size() != width_) throw std::invalid_argument("KV archive size");
-        if (owners_.empty()) {
+        if (!capacity_) {
             if (!reload) {
                 write(id, data);
                 if (uma_) ++stats_.uma_bypassed;
             }
-            return;
+            return none;
         }
+        Id displaced = none;
         auto& incoming = records_.at(id);
         if (incoming.slot != none) throw std::logic_error("duplicate KV archive");
         if (!reload) ++tick_;
@@ -124,25 +158,26 @@ public:
             incoming.slot = free_.back();
             free_.pop_back();
         } else {
-            auto rank = [&](Id block) {
-                const auto& r = records_[block];
-                return std::tuple{pinned(block), heat(r), r.last};
-            };
-            const auto target = std::ranges::min_element(owners_, std::less<>{}, rank);
-            auto& victim = records_[*target];
-            if (reload && incoming.heat <= heat(victim)) return;
-            write(*target, std::span<const std::byte>(slot(victim.slot)));
+            displaced = candidate(pinned);
+            auto& victim = records_[displaced];
+            if (reload && incoming.heat <= heat(victim)) return none;
+            if (!victim.durable) {
+                write(displaced, slot(victim.slot));
+                ++stats_.l2_to_l3_spills;
+                stats_.spill_bytes += width_;
+            }
+            unlink(displaced);
             incoming.slot = victim.slot;
-            victim.slot = none;
-            ++stats_.l2_to_l3_spills;
-            stats_.spill_bytes += width_;
+            victim = {};
         }
-        owners_[incoming.slot] = id;
+        incoming.durable = reload;
+        link(id);
         std::ranges::copy(data, slot(incoming.slot).begin());
         if (reload) {
             ++stats_.l3_to_l2_reloads;
             stats_.reload_bytes += width_;
         }
+        return displaced;
     }
 };
 

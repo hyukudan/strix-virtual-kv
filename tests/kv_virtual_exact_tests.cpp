@@ -60,6 +60,28 @@ struct Session {
                                    dma, host, prefixes}, &file};
 };
 
+void crc_vector() {
+    // Twelve bytes exercise both the word loop and the byte tail.
+    KvVirtualConfig c{1, 12, 1, 1, 1, false, true, 1, {}, {}};
+    std::byte ring[12]{}, hot[12]{}, dma[24]{}, host[12]{};
+    KvDirEntry entries[1]{};
+    Id owners[1]{}, misses[1]{}, slots[1]{};
+    BailoutMailbox mailbox{};
+    KvBlockDirectory pool(c, {ring, hot, entries, owners, mailbox, misses, slots, dma, host}, nullptr);
+    const char data[] = "123456789abc";
+    const auto bytes = std::as_bytes(std::span(data)).first(12);
+    Id crc = UINT32_MAX;
+    for (auto byte : bytes) {
+        crc ^= static_cast<Id>(byte);
+        for (int bit = 0; bit < 8; ++bit)
+            crc = (crc >> 1) ^ ((crc & 1) ? 0x82F63B78U : 0U);
+    }
+    for (Id i = 0; i < 12; i += 3) pool.append_provisional(bytes.subspan(i, 3));
+    pool.commit(4);
+    pool.archive(0);
+    check(entries[0].crc == ~crc, "Castagnoli mismatch");
+}
+
 void spill_policy() {
     KvVirtualConfig config{3, 1U << 29, 1, 1, 1, true, true, 2, {}, {}};
     check(config.set_kv_ram_gib(1).bytes == 0 && !config.host_slots, "UMA budget");
@@ -110,6 +132,16 @@ void spill_policy() {
         check(stats.l2_hits == (shared ? 0U : 26U) && stats.l2_misses == (shared ? 1U : 2U) &&
               stats.l3_to_l2_reloads == 1 && stats.reload_bytes == 16 &&
               stats.spill_bytes == 32, "wrong spill victim or telemetry");
+        const Id clean = shared ? 1 : 0;
+        check(root.entries[clean].state == KvState::COLD_L2, "reload placement");
+        Id disk = 0;
+        while (disk < 3 && root.entries[disk].state != KvState::COLD_L3) ++disk;
+        check(disk < 3, "missing disk victim");
+        for (int i = 0; i < 10 && root.entries[disk].state == KvState::COLD_L3; ++i)
+            fetch(disk);
+        check(root.entries[clean].state == KvState::COLD_L3 &&
+              pool.ram_stats().spill_bytes == 32, "clean victim rewritten");
+        fetch(clean);
     }
 }
 
@@ -184,6 +216,8 @@ void lifecycle() {
     check(std::ranges::equal(root.resident(0), payload.first(16)), "source restore");
     auto stale = a.begin_load(0, 0);
     a.trim_prefix(0);
+    refuses([&] { a.fork_prefix(root, 12); });
+    check(!a.complete(stale, {}), "trim published stale DMA");
     check(root.prefix_refs(1) == 1 && root.prefix_refs(2) == 1, "trim leak");
     a.fork_prefix(root, 12);
     refuses([&] { a.archive(2); });
@@ -208,8 +242,9 @@ void lifecycle() {
     check(root.prefix_refs(1) == 1, "session destruction leaked tail");
 }
 
-void pressure() {
+void pressure(bool trusted) {
     KvVirtualConfig c{3, 16, 2, 2, 4, false, true, 1, {}, {}};
+    c.trust_l2 = trusted;
     std::byte ring[32]{}, hot[32]{}, dma[32]{}, host[16]{};
     KvDirEntry entries[3]{};
     Id owners[2]{}, misses[4]{}, slots[4]{};
@@ -238,9 +273,33 @@ void pressure() {
     pool.archive(1);
     pool.evict(1);
     host[0] ^= std::byte{1};
+    if (trusted) {
+        pool.demand_fetch(0, 1);
+        check(pool.resident(1)[0] == host[0], "trusted hit");
+        return;
+    }
     refuses([&] { pool.demand_fetch(0, 1); });
     check(entries[0].state == KvState::COLD, "entries[0].state == KvState::COLD");
 }
+
+struct CheckedFile : KvBackingFile {
+    KvStreamFile stream;
+    Id corrupt = 0, headers = 0;
+    explicit CheckedFile(std::FILE* f) : stream(f) {}
+    void reserve(std::uint64_t n) override { stream.reserve(n); }
+    void read(std::uint64_t pos, std::span<std::byte> bytes) override {
+        check(pos % 4096 == 0 && bytes.size() % 4096 == 0, "unaligned read");
+        stream.read(pos, bytes);
+        if (!pos) {
+            ++headers;
+            if (corrupt) bytes[corrupt] ^= std::byte{1};
+        }
+    }
+    void write(std::uint64_t pos, std::span<const std::byte> bytes) override {
+        check(pos % 4096 == 0 && bytes.size() % 4096 == 0, "unaligned write");
+        stream.write(pos, bytes);
+    }
+};
 
 void exercise(bool uma, Id width) {
     constexpr Id blocks = 16;
@@ -253,14 +312,20 @@ void exercise(bool uma, Id width) {
     BailoutMailbox mailbox{};
     KvVirtualBuffers b{ring, hot, entries, owners, mailbox, misses, slots, dma, host};
     std::unique_ptr<std::FILE, FileCloser> stream(temporary());
-    KvStreamFile file(stream.get());
+    CheckedFile checked(stream.get());
+    auto& file = checked.stream;
     auto bad = c;
     bad.uma = !uma;
     refuses([&] { plan_virtual_kv(bad); });
     auto short_buffers = b;
     short_buffers.hot = b.hot.subspan(1);
     refuses([&] { KvBlockDirectory invalid(c, short_buffers, &file); });
-    KvBlockDirectory pool(c, b, &file);
+    for (Id pos : {24U, 56U, 124U}) {
+        checked.corrupt = pos;
+        refuses([&] { KvBlockDirectory invalid(c, b, &checked); });
+    }
+    checked.corrupt = checked.headers = 0;
+    KvBlockDirectory pool(c, b, &checked);
     const auto& a = pool.accounting();
     check(a.total_device_bytes == ring.size() + hot.size() + sizeof(entries) + sizeof(owners)
            + sizeof(mailbox) + sizeof(misses) + sizeof(slots), "a.total_device_bytes == ring.size() + hot.size() + sizeof(entries) + sizeof(owners)            + sizeof(mailbox) + sizeof(misses) + sizeof(slots)");
@@ -301,7 +366,8 @@ void exercise(bool uma, Id width) {
         pool.archive(id);
         check(entries[id].state == KvState::RESIDENT_BACKED, "entries[id].state == KvState::RESIDENT_BACKED");
         pool.evict(id);
-        check(entries[id].state == KvState::COLD, "entries[id].state == KvState::COLD");
+        check(entries[id].state == (id < c.host_slots ? KvState::COLD_L2 : KvState::COLD_L3)
+              && entries[id].slot == (id < c.host_slots ? id : kv_no_slot), "wrong cold tier");
         if (id < c.host_slots) {
             file.read(0, snapshot);
             check(snapshot == initial, "snapshot == initial");
@@ -311,12 +377,16 @@ void exercise(bool uma, Id width) {
     const auto stale = pool.begin_load(0, 3);
     check(entries[0].state == KvState::LOADING, "entries[0].state == KvState::LOADING");
     if (!pool.cancel(stale)) throw std::logic_error("cancel failed");
-    const auto retry = pool.begin_load(0, 3);
+    refuses([&] { pool.begin_load(1, 3); });
+    refuses([&] { pool.resident(3); });
+    const auto retry = pool.begin_load(0, 2);
     check(!pool.complete(stale, std::span(reference).first(width)) && !pool.cancel(stale), "!pool.complete(stale, std::span(reference).first(width)) && !pool.cancel(stale)");
     check(entries[0].state == KvState::LOADING, "entries[0].state == KvState::LOADING");
     if (!pool.cancel(retry)) throw std::logic_error("retry failed");
 
-    for (const Id pos : {24U, 56U, 4096U}) {
+    check(!pool.retire(stale) && pool.retire(retry) && !pool.retire(retry), "DMA retirement");
+    {
+        constexpr Id pos = 4096;
         auto byte = std::span(snapshot).subspan(pos, 1);
         file.read(pos, byte);
         byte[0] ^= std::byte{1};
@@ -353,14 +423,18 @@ void exercise(bool uma, Id width) {
         }
         for (auto id : order) pool.evict(id);
     }
+    check(checked.headers == 1, "header reread");
 }
 } // namespace
 
 int main() {
+    crc_vector();
     spill_policy();
     lifecycle();
-    pressure();
+    pressure(false);
+    pressure(true);
     exercise(true, 8192);
     exercise(false, 4608);
+    exercise(true, 4608);
     std::puts("KV virtual EXACT host tests passed");
 }

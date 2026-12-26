@@ -1,10 +1,11 @@
 #include "strix/session/kv_virtual_pool.hpp"
-#if __has_include("strix/crc32c.hpp")
-#include "strix/crc32c.hpp"
-#else
-#define STRIX_KV_STANDALONE_CRC32C 1
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(STRIX_KV_PORTABLE_CRC)
+#define STRIX_KV_X64_CRC
+#include <nmmintrin.h>
+#ifdef _MSC_VER
+#include <intrin.h>
 #endif
-
+#endif
 #include <algorithm>
 #include <climits>
 #include <cstring>
@@ -12,8 +13,7 @@
 #include <stdexcept>
 
 namespace strix::session {
-#ifdef STRIX_KV_STANDALONE_CRC32C
-namespace crc32c {
+namespace {
 constexpr std::array<std::uint32_t, 256> make_table() noexcept {
     std::array<std::uint32_t, 256> t{};
     for (std::uint32_t i = 0; i < 256U; ++i) {
@@ -23,15 +23,47 @@ constexpr std::array<std::uint32_t, 256> make_table() noexcept {
     }
     return t;
 }
-inline std::uint32_t compute(std::span<const std::byte> data) noexcept {
+std::uint32_t portable_crc(std::span<const std::byte> data) noexcept {
     static constexpr auto table = make_table();
     std::uint32_t crc = 0xFFFFFFFFU;
     for (std::byte b : data) crc = table[(crc ^ static_cast<std::uint8_t>(b)) & 0xFFU] ^ (crc >> 8U);
     return ~crc;
 }
-} // namespace crc32c
+
+#ifdef STRIX_KV_X64_CRC
+#ifndef _MSC_VER
+__attribute__((target("sse4.2")))
 #endif
-namespace {
+std::uint32_t hardware_crc(std::span<const std::byte> data) noexcept {
+    std::uint64_t crc = UINT32_MAX;
+    while (data.size() >= 8) {
+        std::uint64_t word;
+        std::memcpy(&word, data.data(), sizeof word);
+        crc = _mm_crc32_u64(crc, word);
+        data = data.subspan(8);
+    }
+    auto tail = static_cast<std::uint32_t>(crc);
+    for (auto b : data) tail = _mm_crc32_u8(tail, static_cast<unsigned char>(b));
+    return ~tail;
+}
+#endif
+
+std::uint32_t checksum(std::span<const std::byte> data) noexcept {
+#ifdef STRIX_KV_X64_CRC
+#ifdef _MSC_VER
+    static const bool supported = [] {
+        int regs[4];
+        __cpuid(regs, 1);
+        return (regs[2] & (1 << 20)) != 0;
+    }();
+#else
+    static const bool supported = __builtin_cpu_supports("sse4.2");
+#endif
+    if (supported) return hardware_crc(data);
+#endif
+    return portable_crc(data);
+}
+
 using Id = std::uint32_t;
 using Size = std::uint64_t;
 constexpr Size page = 4096;
@@ -59,7 +91,7 @@ static_assert(sizeof(Header) == 128 && offsetof(Header, crc) == 124);
 Header header(const KvVirtualConfig& c) {
     Header h{0x31564b5849525453ULL, 1, c.block_bytes, c.blocks, c.host_slots,
              c.model_digest, c.layout_digest, {}, 0};
-    h.crc = crc32c::compute(std::as_bytes(std::span{&h, 1}).first(124));
+    h.crc = checksum(std::as_bytes(std::span{&h, 1}).first(124));
     return h;
 }
 
@@ -126,7 +158,7 @@ KvVirtualAccounting plan_virtual_kv(const KvVirtualConfig& c) {
 }
 
 KvBlockDirectory::KvBlockDirectory(KvVirtualConfig c, KvVirtualBuffers b, KvBackingFile* file)
-    : c_(c), a_(plan_virtual_kv(c)), b_(b), file_(file), free_(c.hot_slots) {
+    : c_(c), a_(plan_virtual_kv(c)), quarantine_(c.hot_slots), b_(b), file_(file), free_(c.hot_slots) {
     require(b.ring.size() == a_.ring_bytes && b.hot.size() == a_.hot_bytes &&
             b.entries.size() == c.blocks && b.owners.size() == c.hot_slots &&
             b.misses.size() == c.max_selected && b.slots.size() == c.max_selected &&
@@ -143,7 +175,12 @@ KvBlockDirectory::KvBlockDirectory(KvVirtualConfig c, KvVirtualBuffers b, KvBack
         require(file_, "missing KV backing file");
         file_->reserve(a_.disk_bytes);
         const auto h = header(c);
-        file_->write(0, std::as_bytes(std::span{&h, 1}));
+        alignas(page) std::array<std::byte, page> buffer{};
+        std::memcpy(buffer.data(), &h, sizeof h);
+        file_->write(0, buffer);
+        buffer.fill({});
+        file_->read(0, buffer);
+        require(std::memcmp(buffer.data(), &h, sizeof h) == 0, "KV header mismatch");
     }
     std::ranges::fill(b.entries, KvDirEntry{});
     std::ranges::fill(b.owners, kv_no_slot);
@@ -168,7 +205,7 @@ void KvBlockDirectory::release(Id slot) {
 long KvBlockDirectory::prefix_refs(Id id) const {
     require(id < committed_ / 4, "unsealed KV prefix");
     const auto slot = b_.entries[id].slot;
-    if (slot == kv_no_slot || b_.prefixes.empty()) return 0;
+    if (b_.entries[id].state == KvState::COLD || slot == kv_no_slot || b_.prefixes.empty()) return 0;
     return b_.prefixes[slot].ref.use_count();
 }
 
@@ -181,12 +218,13 @@ void KvBlockDirectory::fork_prefix(KvBlockDirectory& src, Size tokens) {
     // Prepare all descriptors before publishing any destination entries.
     for (Id id = 0; id < (tokens + 3) / 4; ++id) {
         const auto& e = src.sealed(id);
+        require(e.state != KvState::COLD, "cold KV prefix");
         const auto bytes = src.resident(e.slot);
         require((id == tokens / 4 || available(id)) && b_.entries[id].generation != UINT32_MAX,
                 "KV prefix slot unavailable");
         auto& p = src.b_.prefixes[e.slot];
         if (!p.ref) {
-            const auto crc = crc32c::compute(bytes);
+            const auto crc = checksum(bytes);
             require(e.state == KvState::RESIDENT_DIRTY || crc == e.crc, "KV prefix CRC mismatch");
             p.ref = std::make_shared<const KvPrefixBlock>(bytes, crc);
             p.pin = p.ref;
@@ -216,7 +254,10 @@ void KvBlockDirectory::trim_prefix(Size tokens) {
         if (policy_) policy_->discard(id);
         if (!shared_.empty()) shared_[id].reset();
         if (!policy_ && id < c_.host_slots && e.state != KvState::RESIDENT_DIRTY) --host_used_;
-        if (e.slot != kv_no_slot) release(e.slot);
+        if (e.state == KvState::LOADING)
+            quarantine_[e.slot] = KvLoad{id, e.slot, e.generation - 1};
+        else if (e.state != KvState::COLD && e.slot != kv_no_slot)
+            release(e.slot);
         e = {KvState::PROVISIONAL, kv_no_slot, e.generation, 0};
     }
     tail_.reset();
@@ -287,7 +328,7 @@ KvDirEntry& KvBlockDirectory::sealed(Id id) {
 }
 
 std::span<const std::byte> KvBlockDirectory::resident(Id slot) const {
-    require(slot < c_.hot_slots && b_.owners[slot] != kv_no_slot &&
+    require(slot < c_.hot_slots && !quarantine_[slot] && b_.owners[slot] != kv_no_slot &&
             b_.entries[b_.owners[slot]].state != KvState::LOADING, "KV slot unavailable");
     if (!b_.prefixes.empty() && b_.prefixes[slot].ref)
         return b_.prefixes[slot].ref->bytes;
@@ -295,18 +336,43 @@ std::span<const std::byte> KvBlockDirectory::resident(Id slot) const {
 }
 
 // Automatic placement uses stable per-block offsets across slot changes.
-Size KvBlockDirectory::offset(Id id) const {
-    return page + Size(policy_ ? id : id - c_.host_slots) * c_.block_bytes;
+void KvBlockDirectory::transfer(Id id, std::span<std::byte> dst, std::span<const std::byte> src) {
+    const Size index = policy_ ? id : id - c_.host_slots;
+    if (c_.block_bytes != 4608) {
+        const Size pos = page + index * c_.block_bytes;
+        if (src.empty()) file_->read(pos, dst);
+        else file_->write(pos, src);
+        return;
+    }
+    // Eight records share nine pages. Preserve both neighbors on a write.
+    const Size extent = page + (index / 8) * (9 * page);
+    const Size pos = extent + (index % 8) * page;
+    alignas(page) std::array<std::byte, 2 * page> window;
+    file_->read(pos, window);
+    auto record = std::span(window).subspan((index % 8) * 512, 4608);
+    if (src.empty()) std::ranges::copy(record, dst.begin());
+    else {
+        std::ranges::copy(src, record.begin());
+        file_->write(pos, window);
+    }
+}
+
+void KvBlockDirectory::cold(Id id) {
+    auto& e = b_.entries[id];
+    e.slot = policy_ ? policy_->host_slot(id) : (id < c_.host_slots ? id : kv_no_slot);
+    e.state = e.slot == kv_no_slot ? KvState::COLD_L3 : KvState::COLD_L2;
 }
 
 void KvBlockDirectory::admit(Id id, std::span<const std::byte> bytes, bool reload) {
-    policy_->admit(id, bytes, reload, [&](Id victim) {
+    const Id displaced = policy_->admit(id, bytes, reload, [&](Id victim) {
         return prefix_refs(victim) > 1 || (!shared_.empty() && !shared_[victim].expired());
     }, [&](Id victim, std::span<const std::byte> payload) {
         if (victim != id)
-            require(crc32c::compute(payload) == b_.entries[victim].crc, "KV spill CRC mismatch");
-        file_->write(offset(victim), payload);
+            require(checksum(payload) == b_.entries[victim].crc, "KV spill CRC mismatch");
+        transfer(victim, {}, payload);
     });
+    if (displaced != kv_no_slot && b_.entries[displaced].state == KvState::COLD_L2)
+        cold(displaced);
 }
 
 void KvBlockDirectory::archive(Id id) {
@@ -316,7 +382,7 @@ void KvBlockDirectory::archive(Id id) {
     require(policy_ || id < c_.host_slots || host_used_ == c_.host_slots, "KV archive host prefix first");
     auto slab = b_.dma.first(c_.block_bytes);
     std::ranges::copy(resident(e.slot), slab.begin());
-    const auto crc = crc32c::compute(slab);
+    const auto crc = checksum(slab);
     if (!b_.prefixes.empty() && b_.prefixes[e.slot].ref)
         require(crc == b_.prefixes[e.slot].ref->crc, "KV shared payload changed");
     if (policy_) {
@@ -325,7 +391,7 @@ void KvBlockDirectory::archive(Id id) {
         std::ranges::copy(slab, slice(b_.host, id, c_.block_bytes).begin());
         ++host_used_;
     } else {
-        file_->write(offset(id), slab);
+        transfer(id, {}, slab);
     }
     e.crc = crc;
     e.state = KvState::RESIDENT_BACKED;
@@ -337,8 +403,7 @@ void KvBlockDirectory::evict(Id id) {
     if (!shared_.empty() && prefix_refs(id) > 1)
         shared_[id] = b_.prefixes[e.slot].ref;
     release(e.slot);
-    e.slot = kv_no_slot;
-    e.state = KvState::COLD;
+    cold(id);
 }
 
 KvLoad KvBlockDirectory::begin_load(Id id, Id slot) {
@@ -361,22 +426,33 @@ bool KvBlockDirectory::current(KvLoad t) const {
 
 bool KvBlockDirectory::cancel(KvLoad t) {
     if (!current(t)) return false;
-    auto& e = b_.entries[t.block];
-    release(t.slot);
-    e.slot = kv_no_slot;
-    e.state = KvState::COLD;
+    quarantine_[t.slot] = t;
+    cold(t.block);
     return true;
 }
 
+bool KvBlockDirectory::retire(KvLoad t) {
+    if (t.slot >= quarantine_.size()) return false;
+    auto& q = quarantine_[t.slot];
+    if (!q || q->block != t.block || q->generation != t.generation) return false;
+    q.reset();
+    release(t.slot);
+    return true;
+}
+
+void KvBlockDirectory::publish(KvLoad t, std::span<const std::byte> staged) {
+    std::ranges::copy(staged, slice(b_.hot, t.slot, c_.block_bytes).begin());
+    b_.entries[t.block].state = KvState::RESIDENT_BACKED;
+}
+
 bool KvBlockDirectory::complete(KvLoad t, std::span<const std::byte> staged) {
-    if (!current(t)) return false;
-    auto& e = b_.entries[t.block];
-    if (staged.size() != c_.block_bytes || crc32c::compute(staged) != e.crc) {
+    if (retire(t) || !current(t)) return false;
+    if (staged.size() != c_.block_bytes || checksum(staged) != b_.entries[t.block].crc) {
         cancel(t);
+        retire(t);
         throw std::runtime_error("KV block CRC32C mismatch");
     }
-    std::ranges::copy(staged, slice(b_.hot, t.slot, c_.block_bytes).begin());
-    e.state = KvState::RESIDENT_BACKED;
+    publish(t, staged);
     return true;
 }
 
@@ -387,20 +463,15 @@ void KvBlockDirectory::demand_fetch(Id id, Id slot) {
         const bool hit = policy_ ? policy_->lookup(id, slab) : id < c_.host_slots;
         if (hit && !policy_)
             std::ranges::copy(slice(b_.host, id, c_.block_bytes), slab.begin());
-        if (!hit) {
-            Header actual{};
-            file_->read(0, std::as_writable_bytes(std::span{&actual, 1}));
-            const auto expected = header(c_);
-            require(std::memcmp(&actual, &expected, sizeof(Header)) == 0, "KV header mismatch");
-            file_->read(offset(id), slab);
-            if (policy_ && c_.host_slots) {
-                require(crc32c::compute(slab) == b_.entries[id].crc, "KV reload CRC mismatch");
-                admit(id, slab, true);
-            }
-        }
-        require(complete(t, slab), "stale KV demand");
+        if (!hit) transfer(id, slab, {});
+        if (!hit || !c_.trust_l2)
+            require(checksum(slab) == b_.entries[id].crc, "KV block CRC32C mismatch");
+        if (!hit && policy_ && c_.host_slots) admit(id, slab, true);
+        require(current(t), "stale KV demand");
+        publish(t, slab);
     } catch (...) {
         cancel(t);
+        retire(t);
         throw;
     }
 }
