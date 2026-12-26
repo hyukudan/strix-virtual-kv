@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <span>
 
 namespace strix::session {
@@ -43,6 +44,17 @@ struct KvVirtualAccounting {
 // fixed-address spans. Index and recurrent state stay with their existing owners.
 KvVirtualAccounting plan_virtual_kv(const KvVirtualConfig&);
 
+// Optional, caller-reserved host metadata per hot slot. The original hot
+// arena must outlive all forks and cannot be rebound while pins remain.
+struct KvPrefixBlock {
+    std::span<const std::byte> bytes;
+    std::uint32_t crc;
+};
+struct KvPrefixSlot {
+    std::shared_ptr<const KvPrefixBlock> ref;
+    std::weak_ptr<const KvPrefixBlock> pin;
+};
+
 struct KvVirtualBuffers {
     std::span<std::byte> ring, hot;
     std::span<KvDirEntry> entries;
@@ -50,6 +62,7 @@ struct KvVirtualBuffers {
     BailoutMailbox& mailbox;
     std::span<std::uint32_t> misses, slots;
     std::span<std::byte> dma, host;
+    std::span<KvPrefixSlot> prefixes{};
 };
 
 // Borrowed session-private file. Transport owns aligned subrange I/O and
@@ -82,6 +95,7 @@ struct KvLoad {
 class KvBlockDirectory {
 public:
     KvBlockDirectory(KvVirtualConfig, KvVirtualBuffers, KvBackingFile*);
+    ~KvBlockDirectory();
     KvBlockDirectory(const KvBlockDirectory&) = delete;
     KvBlockDirectory& operator=(const KvBlockDirectory&) = delete;
     const KvVirtualAccounting& accounting() const { return a_; }
@@ -90,6 +104,12 @@ public:
     void append_provisional(std::span<const std::byte> row);
     void commit(std::uint64_t end_token);
     void truncate(std::uint64_t new_end_token);
+    // Serialize attachment with both directories. Afterwards sessions run
+    // independently. Only resident sealed blocks can supply prefix bytes.
+    void fork_prefix(KvBlockDirectory& source, std::uint64_t tokens);
+    // Release an inherited suffix before committing any private extension.
+    void trim_prefix(std::uint64_t tokens);
+    long prefix_refs(std::uint32_t block) const;
     // Archive the host prefix before submitting any overflow block.
     void archive(std::uint32_t block);
     void evict(std::uint32_t block);
@@ -101,12 +121,17 @@ public:
 private:
     KvDirEntry& sealed(std::uint32_t);
     bool current(KvLoad) const;
+    bool available(std::uint32_t slot) const;
+    void release(std::uint32_t slot);
+    void invalidate(std::uint64_t first, std::uint64_t end);
     std::uint64_t offset(std::uint32_t) const;
     KvVirtualConfig c_;
     KvVirtualAccounting a_;
     KvVirtualBuffers b_;
     KvBackingFile* file_;
     std::uint64_t committed_ = 0, end_ = 0;
+    std::uint64_t inherited_ = 0;
+    std::shared_ptr<const KvPrefixBlock> tail_;
     std::uint32_t free_, cursor_ = 0, host_used_ = 0;
 };
 
