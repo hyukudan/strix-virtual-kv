@@ -103,6 +103,8 @@ KvVirtualAccounting plan_virtual_kv(const KvVirtualConfig& c) {
             c.hot_slots && c.max_selected && c.host_slots <= c.blocks, "invalid KV geometry");
     if (c.uma)
         require(!c.enable_host_l2 && !c.host_slots, "UMA KV requires zero host L2 bytes");
+    else if (c.automatic_spill)
+        require(c.enable_host_l2 == (c.host_slots != 0), "invalid KV host budget");
     else
         require(c.enable_host_l2 && c.host_slots, "discrete KV requires host L2 before L3");
     KvVirtualAccounting a{};
@@ -118,7 +120,7 @@ KvVirtualAccounting plan_virtual_kv(const KvVirtualConfig& c) {
         a.total_device_bytes = add(a.total_device_bytes, bytes);
     a.dma_bytes = add(0, 2 * width);
     a.host_l2_bytes = add(0, width * c.host_slots);
-    const Size payload = width * (c.blocks - c.host_slots);
+    const Size payload = width * (c.automatic_spill && c.blocks > c.host_slots ? c.blocks : c.blocks - c.host_slots);
     if (payload) a.disk_bytes = page + (payload + page - 1) / page * page;
     return a;
 }
@@ -133,6 +135,10 @@ KvBlockDirectory::KvBlockDirectory(KvVirtualConfig c, KvVirtualBuffers b, KvBack
     require(b.prefixes.empty() || b.prefixes.size() == c.hot_slots, "KV prefix reservation");
     for (const auto& p : b.prefixes)
         require(!p.ref && p.pin.expired(), "KV arena still shared");
+    if (c.automatic_spill) {
+        policy_.emplace(c.blocks, c.block_bytes, c.host_slots, c.uma, b.host);
+        if (!b.prefixes.empty() && c.host_slots) shared_.resize(c.blocks);
+    }
     if (a_.disk_bytes) {
         require(file_, "missing KV backing file");
         file_->reserve(a_.disk_bytes);
@@ -207,7 +213,9 @@ void KvBlockDirectory::trim_prefix(Size tokens) {
     invalidate(tokens, end_);
     for (Id id = static_cast<Id>(tokens / 4); id < committed_ / 4; ++id) {
         auto& e = b_.entries[id];
-        if (id < c_.host_slots && e.state != KvState::RESIDENT_DIRTY) --host_used_;
+        if (policy_) policy_->discard(id);
+        if (!shared_.empty()) shared_[id].reset();
+        if (!policy_ && id < c_.host_slots && e.state != KvState::RESIDENT_DIRTY) --host_used_;
         if (e.slot != kv_no_slot) release(e.slot);
         e = {KvState::PROVISIONAL, kv_no_slot, e.generation, 0};
     }
@@ -286,21 +294,34 @@ std::span<const std::byte> KvBlockDirectory::resident(Id slot) const {
     return slice(b_.hot, slot, c_.block_bytes);
 }
 
-// Fill L2 with the chronological prefix. Only the overflow consumes disk quota.
+// Automatic placement uses stable per-block offsets across slot changes.
 Size KvBlockDirectory::offset(Id id) const {
-    return page + Size(id - c_.host_slots) * c_.block_bytes;
+    return page + Size(policy_ ? id : id - c_.host_slots) * c_.block_bytes;
+}
+
+void KvBlockDirectory::admit(Id id, std::span<const std::byte> bytes, bool reload) {
+    policy_->admit(id, bytes, reload, [&](Id victim) {
+        return prefix_refs(victim) > 1 || (!shared_.empty() && !shared_[victim].expired());
+    }, [&](Id victim, std::span<const std::byte> payload) {
+        if (victim != id)
+            require(crc32c::compute(payload) == b_.entries[victim].crc, "KV spill CRC mismatch");
+        file_->write(offset(victim), payload);
+    });
 }
 
 void KvBlockDirectory::archive(Id id) {
+    if (policy_ && id < c_.blocks && id >= committed_ / 4) policy_->skip_speculative();
     auto& e = sealed(id);
     require(e.state == KvState::RESIDENT_DIRTY, "KV archive requires dirty block");
-    require(id < c_.host_slots || host_used_ == c_.host_slots, "KV archive host prefix first");
+    require(policy_ || id < c_.host_slots || host_used_ == c_.host_slots, "KV archive host prefix first");
     auto slab = b_.dma.first(c_.block_bytes);
     std::ranges::copy(resident(e.slot), slab.begin());
     const auto crc = crc32c::compute(slab);
     if (!b_.prefixes.empty() && b_.prefixes[e.slot].ref)
         require(crc == b_.prefixes[e.slot].ref->crc, "KV shared payload changed");
-    if (id < c_.host_slots) {
+    if (policy_) {
+        admit(id, slab, false);
+    } else if (id < c_.host_slots) {
         std::ranges::copy(slab, slice(b_.host, id, c_.block_bytes).begin());
         ++host_used_;
     } else {
@@ -313,6 +334,8 @@ void KvBlockDirectory::archive(Id id) {
 void KvBlockDirectory::evict(Id id) {
     auto& e = sealed(id);
     require(e.state == KvState::RESIDENT_BACKED, "KV eviction requires backing");
+    if (!shared_.empty() && prefix_refs(id) > 1)
+        shared_[id] = b_.prefixes[e.slot].ref;
     release(e.slot);
     e.slot = kv_no_slot;
     e.state = KvState::COLD;
@@ -361,14 +384,19 @@ void KvBlockDirectory::demand_fetch(Id id, Id slot) {
     const auto t = begin_load(id, slot);
     try {
         auto slab = b_.dma.last(c_.block_bytes);
-        if (id < c_.host_slots) {
+        const bool hit = policy_ ? policy_->lookup(id, slab) : id < c_.host_slots;
+        if (hit && !policy_)
             std::ranges::copy(slice(b_.host, id, c_.block_bytes), slab.begin());
-        } else {
+        if (!hit) {
             Header actual{};
             file_->read(0, std::as_writable_bytes(std::span{&actual, 1}));
             const auto expected = header(c_);
             require(std::memcmp(&actual, &expected, sizeof(Header)) == 0, "KV header mismatch");
             file_->read(offset(id), slab);
+            if (policy_ && c_.host_slots) {
+                require(crc32c::compute(slab) == b_.entries[id].crc, "KV reload CRC mismatch");
+                admit(id, slab, true);
+            }
         }
         require(complete(t, slab), "stale KV demand");
     } catch (...) {

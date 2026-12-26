@@ -1,5 +1,7 @@
 #pragma once
 
+#include "kv_ram_tier_policy.hpp"
+#include <optional>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -32,6 +34,15 @@ struct KvVirtualConfig {
     bool uma, enable_host_l2;
     std::uint32_t host_slots;
     std::array<std::byte, 32> model_digest, layout_digest;
+    bool automatic_spill = false;
+
+    KvRamBudget set_kv_ram_gib(std::uint64_t gib) {
+        const auto budget = kv_ram_budget(gib, uma, block_bytes, blocks);
+        automatic_spill = true;
+        host_slots = budget.slots;
+        enable_host_l2 = host_slots != 0;
+        return budget;
+    }
 };
 
 struct KvVirtualAccounting {
@@ -110,7 +121,8 @@ public:
     // Release an inherited suffix before committing any private extension.
     void trim_prefix(std::uint64_t tokens);
     long prefix_refs(std::uint32_t block) const;
-    // Archive the host prefix before submitting any overflow block.
+    // Fixed placement requires archiving the host prefix before overflow.
+    KvRamStats ram_stats() const { return policy_ ? policy_->stats() : KvRamStats{}; }
     void archive(std::uint32_t block);
     void evict(std::uint32_t block);
     KvLoad begin_load(std::uint32_t block, std::uint32_t slot);
@@ -125,6 +137,9 @@ private:
     void release(std::uint32_t slot);
     void invalidate(std::uint64_t first, std::uint64_t end);
     std::uint64_t offset(std::uint32_t) const;
+    void admit(std::uint32_t, std::span<const std::byte>, bool reload);
+    std::optional<KvRamTierPolicy> policy_;
+    std::vector<std::weak_ptr<const KvPrefixBlock>> shared_;
     KvVirtualConfig c_;
     KvVirtualAccounting a_;
     KvVirtualBuffers b_;
