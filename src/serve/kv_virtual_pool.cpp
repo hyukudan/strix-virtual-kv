@@ -101,8 +101,10 @@ void KvStreamFile::read(Size pos, std::span<std::byte> bytes) {
 KvVirtualAccounting plan_virtual_kv(const KvVirtualConfig& c) {
     require(c.blocks && c.block_bytes && c.block_bytes % 4 == 0 && c.ring_blocks &&
             c.hot_slots && c.max_selected && c.host_slots <= c.blocks, "invalid KV geometry");
-    require(c.enable_host_l2 == (c.host_slots != 0) && c.enable_host_l2 != c.uma,
-            "KV L2 requires discrete memory and nonzero host capacity");
+    if (c.uma)
+        require(!c.enable_host_l2 && !c.host_slots, "UMA KV requires zero host L2 bytes");
+    else
+        require(c.enable_host_l2 && c.host_slots, "discrete KV requires host L2 before L3");
     KvVirtualAccounting a{};
     const Size width = c.block_bytes;
     a.ring_bytes = add(0, width * c.ring_blocks);
@@ -128,6 +130,9 @@ KvBlockDirectory::KvBlockDirectory(KvVirtualConfig c, KvVirtualBuffers b, KvBack
             b.misses.size() == c.max_selected && b.slots.size() == c.max_selected &&
             b.dma.size() == a_.dma_bytes && b.host.size() == a_.host_l2_bytes,
             "KV reservation mismatch");
+    require(b.prefixes.empty() || b.prefixes.size() == c.hot_slots, "KV prefix reservation");
+    for (const auto& p : b.prefixes)
+        require(!p.ref && p.pin.expired(), "KV arena still shared");
     if (a_.disk_bytes) {
         require(file_, "missing KV backing file");
         file_->reserve(a_.disk_bytes);
@@ -139,32 +144,130 @@ KvBlockDirectory::KvBlockDirectory(KvVirtualConfig c, KvVirtualBuffers b, KvBack
     b.mailbox = {};
 }
 
+KvBlockDirectory::~KvBlockDirectory() {
+    for (auto& p : b_.prefixes) p.ref.reset();
+}
+
+bool KvBlockDirectory::available(Id slot) const {
+    return b_.owners[slot] == kv_no_slot &&
+           (b_.prefixes.empty() || b_.prefixes[slot].pin.expired());
+}
+
+void KvBlockDirectory::release(Id slot) {
+    if (!b_.prefixes.empty()) b_.prefixes[slot].ref.reset();
+    b_.owners[slot] = kv_no_slot;
+    ++free_;
+}
+
+long KvBlockDirectory::prefix_refs(Id id) const {
+    require(id < committed_ / 4, "unsealed KV prefix");
+    const auto slot = b_.entries[id].slot;
+    if (slot == kv_no_slot || b_.prefixes.empty()) return 0;
+    return b_.prefixes[slot].ref.use_count();
+}
+
+void KvBlockDirectory::fork_prefix(KvBlockDirectory& src, Size tokens) {
+    require(this != &src && !end_ && tokens <= Size(c_.blocks) * 4 &&
+            tokens <= src.committed_ / 4 * 4 && tokens / 4 <= free_ &&
+            !b_.prefixes.empty() && !src.b_.prefixes.empty() &&
+            c_.block_bytes == src.c_.block_bytes && c_.model_digest == src.c_.model_digest &&
+            c_.layout_digest == src.c_.layout_digest, "invalid KV prefix");
+    // Prepare all descriptors before publishing any destination entries.
+    for (Id id = 0; id < (tokens + 3) / 4; ++id) {
+        const auto& e = src.sealed(id);
+        const auto bytes = src.resident(e.slot);
+        require((id == tokens / 4 || available(id)) && b_.entries[id].generation != UINT32_MAX,
+                "KV prefix slot unavailable");
+        auto& p = src.b_.prefixes[e.slot];
+        if (!p.ref) {
+            const auto crc = crc32c::compute(bytes);
+            require(e.state == KvState::RESIDENT_DIRTY || crc == e.crc, "KV prefix CRC mismatch");
+            p.ref = std::make_shared<const KvPrefixBlock>(bytes, crc);
+            p.pin = p.ref;
+        }
+    }
+    for (Id id = 0; id < (tokens + 3) / 4; ++id) {
+        const auto& ref = src.b_.prefixes[src.b_.entries[id].slot].ref;
+        if (id == tokens / 4) {
+            tail_ = ref;
+            break;
+        }
+        b_.prefixes[id].ref = ref;
+        b_.owners[id] = id;
+        auto& e = b_.entries[id];
+        e = {KvState::RESIDENT_DIRTY, id, e.generation + 1, ref->crc};
+        --free_;
+    }
+    inherited_ = committed_ = end_ = tokens;
+}
+
+void KvBlockDirectory::trim_prefix(Size tokens) {
+    require(committed_ == inherited_ && tokens <= inherited_ && tokens % 4 == 0,
+            "KV trim requires inherited block boundary");
+    invalidate(tokens, end_);
+    for (Id id = static_cast<Id>(tokens / 4); id < committed_ / 4; ++id) {
+        auto& e = b_.entries[id];
+        if (id < c_.host_slots && e.state != KvState::RESIDENT_DIRTY) --host_used_;
+        if (e.slot != kv_no_slot) release(e.slot);
+        e = {KvState::PROVISIONAL, kv_no_slot, e.generation, 0};
+    }
+    tail_.reset();
+    inherited_ = committed_ = end_ = tokens;
+}
+
 void KvBlockDirectory::append_provisional(std::span<const std::byte> row) {
     const Id width = c_.block_bytes / 4;
     require(row.size() == width && end_ < Size(c_.blocks) * 4 &&
             end_ - committed_ / 4 * 4 < Size(c_.ring_blocks) * 4, "KV provisional capacity");
+    if (tail_) {
+        auto dst = slice(b_.ring, static_cast<Id>(end_ / 4 % c_.ring_blocks), c_.block_bytes);
+        std::ranges::copy(tail_->bytes.first((end_ % 4) * width), dst.begin());
+        tail_.reset();
+    }
     const auto index = static_cast<std::size_t>(end_ % (Size(c_.ring_blocks) * 4));
     std::ranges::copy(row, b_.ring.subspan(index * width, width).begin());
     ++end_;
 }
 
+void KvBlockDirectory::invalidate(Size first, Size end) {
+    if (first == end) return;
+    const auto touched = b_.entries.subspan(first / 4, (end + 3) / 4 - first / 4);
+    for (const auto& e : touched)
+        require(e.generation != UINT32_MAX, "KV generation exhausted");
+    for (auto& e : touched) ++e.generation;
+}
+
 void KvBlockDirectory::truncate(Size end) {
     require(end >= committed_ && end <= end_, "KV rollback crosses commit frontier");
-    // Only commit creates entries. No backing operation accepts IDs >= committed_/4.
+    invalidate(end, end_);
     end_ = end;
 }
 
 void KvBlockDirectory::commit(Size end) {
     require(end >= committed_ && end <= end_, "invalid KV commit");
     require(end / 4 - committed_ / 4 <= free_, "KV L1 backpressure");
+    if (!b_.prefixes.empty() && end / 4 != committed_ / 4) {
+        Id count = 0;
+        // Check from the allocation cursor so sequential commits stay cheap.
+        // Pins can only disappear while this directory owns the mutation pass.
+        Id slot = cursor_;
+        for (Id i = 0; i < c_.hot_slots && count < end / 4 - committed_ / 4; ++i) {
+            if (available(slot)) ++count;
+            slot = (slot + 1) % c_.hot_slots;
+        }
+        require(end / 4 - committed_ / 4 <= count, "KV L1 pinned");
+    }
+    for (Id id = static_cast<Id>(committed_ / 4); id < end / 4; ++id)
+        require(b_.entries[id].generation != UINT32_MAX, "KV generation exhausted");
     for (Id id = static_cast<Id>(committed_ / 4); id < end / 4; ++id) {
-        while (b_.owners[cursor_] != kv_no_slot)
+        while (!available(cursor_))
             cursor_ = (cursor_ + 1) % c_.hot_slots;
         const Id slot = cursor_;
         const auto src = slice(b_.ring, id % c_.ring_blocks, c_.block_bytes);
         std::ranges::copy(src, slice(b_.hot, slot, c_.block_bytes).begin());
         b_.owners[slot] = id;
-        b_.entries[id] = {KvState::RESIDENT_DIRTY, slot, 1, 0};
+        auto& e = b_.entries[id];
+        e = {KvState::RESIDENT_DIRTY, slot, e.generation + 1, 0};
         --free_;
     }
     committed_ = end;
@@ -178,6 +281,8 @@ KvDirEntry& KvBlockDirectory::sealed(Id id) {
 std::span<const std::byte> KvBlockDirectory::resident(Id slot) const {
     require(slot < c_.hot_slots && b_.owners[slot] != kv_no_slot &&
             b_.entries[b_.owners[slot]].state != KvState::LOADING, "KV slot unavailable");
+    if (!b_.prefixes.empty() && b_.prefixes[slot].ref)
+        return b_.prefixes[slot].ref->bytes;
     return slice(b_.hot, slot, c_.block_bytes);
 }
 
@@ -193,6 +298,8 @@ void KvBlockDirectory::archive(Id id) {
     auto slab = b_.dma.first(c_.block_bytes);
     std::ranges::copy(resident(e.slot), slab.begin());
     const auto crc = crc32c::compute(slab);
+    if (!b_.prefixes.empty() && b_.prefixes[e.slot].ref)
+        require(crc == b_.prefixes[e.slot].ref->crc, "KV shared payload changed");
     if (id < c_.host_slots) {
         std::ranges::copy(slab, slice(b_.host, id, c_.block_bytes).begin());
         ++host_used_;
@@ -206,15 +313,14 @@ void KvBlockDirectory::archive(Id id) {
 void KvBlockDirectory::evict(Id id) {
     auto& e = sealed(id);
     require(e.state == KvState::RESIDENT_BACKED, "KV eviction requires backing");
-    b_.owners[e.slot] = kv_no_slot;
-    ++free_;
+    release(e.slot);
     e.slot = kv_no_slot;
     e.state = KvState::COLD;
 }
 
 KvLoad KvBlockDirectory::begin_load(Id id, Id slot) {
     auto& e = sealed(id);
-    require(e.state == KvState::COLD && slot < c_.hot_slots && b_.owners[slot] == kv_no_slot,
+    require(e.state == KvState::COLD && slot < c_.hot_slots && available(slot),
             "KV load needs cold block and free slot");
     require(e.generation != UINT32_MAX, "KV generation exhausted");
     b_.owners[slot] = id;
@@ -233,8 +339,7 @@ bool KvBlockDirectory::current(KvLoad t) const {
 bool KvBlockDirectory::cancel(KvLoad t) {
     if (!current(t)) return false;
     auto& e = b_.entries[t.block];
-    b_.owners[t.slot] = kv_no_slot;
-    ++free_;
+    release(t.slot);
     e.slot = kv_no_slot;
     e.state = KvState::COLD;
     return true;

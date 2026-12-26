@@ -7,6 +7,7 @@
 #include <numeric>
 #include <random>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -42,6 +43,114 @@ std::FILE* temporary() {
 #else
     return std::tmpfile();
 #endif
+}
+
+struct Session {
+    KvVirtualConfig config{3, 16, 3, 3, 4, false, true, 2, {}, {}};
+    std::byte ring[48]{}, hot[48]{}, dma[32]{}, host[32]{};
+    KvDirEntry entries[3]{};
+    KvPrefixSlot prefixes[3]{};
+    Id owners[3]{}, misses[4]{}, slots[4]{};
+    BailoutMailbox mailbox{};
+    std::unique_ptr<std::FILE, FileCloser> stream{temporary()};
+    KvStreamFile file{stream.get()};
+    KvBlockDirectory pool{config, {ring, hot, entries, owners, mailbox, misses, slots,
+                                   dma, host, prefixes}, &file};
+};
+
+void lifecycle() {
+    Session source, left, right;
+    auto& root = source.pool;
+    auto& a = left.pool;
+    auto& b = right.pool;
+    auto uma = source.config;
+    uma.uma = true;
+    refuses([&] { plan_virtual_kv(uma); });
+    uma.enable_host_l2 = false;
+    refuses([&] { plan_virtual_kv(uma); });
+    uma.host_slots = 0;
+    check(plan_virtual_kv(uma).host_l2_bytes == 0, "UMA host duplication");
+    uma.uma = false;
+    refuses([&] { plan_virtual_kv(uma); });
+
+    Bytes data(48);
+    for (Id i = 0; i < data.size(); ++i) data[i] = std::byte(i * 73U);
+    auto payload = std::span(data);
+    for (Id i = 0; i < 12; ++i) root.append_provisional(payload.subspan(i * 4, 4));
+    root.commit(7);
+    refuses([&] { a.fork_prefix(root, 5); });
+    refuses([&] { root.archive(1); });
+    root.truncate(7);
+    check(source.entries[0].generation == 1 && source.entries[1].generation == 1 &&
+          source.entries[2].generation == 1, "rollback generation range");
+    for (Id i = 7; i < 12; ++i) root.append_provisional(payload.subspan(i * 4, 4));
+    root.commit(12);
+    check(source.entries[1].generation == 2, "generation reset on reseal");
+    root.archive(1);
+    refuses([&] { root.archive(2); });
+    root.archive(0);
+    root.archive(2);
+    a.fork_prefix(root, 12);
+    b.fork_prefix(root, 6);
+    check(root.prefix_refs(0) == 3 && root.prefix_refs(1) == 3, "missing prefix pins");
+    check(a.resident(0).data() == b.resident(0).data() &&
+          a.resident(0).data() == root.resident(0).data(), "duplicate prefix");
+    check(std::ranges::all_of(left.hot, [](auto v){ return v == std::byte{}; }),
+          "fork wrote private L1");
+    root.evict(0);
+    refuses([&] { root.begin_load(0, 0); });
+    std::jthread reader([&] {
+        const Id selected[]{2, 0, 1, 0};
+        const auto view = strix::attn::KvResidentView::gather(
+            selected, a.entries(), left.misses, left.slots, left.mailbox, 3);
+        for (Id i = 0; i < 4; ++i)
+            check(std::ranges::equal(a.resident(view.slots[i]), payload.subspan(selected[i]*16, 16)),
+                  "shared gather changed bits");
+        a.archive(0);
+        a.evict(0);
+    });
+    std::jthread writer([&] {
+        const Bytes row(4, std::byte{255});
+        b.append_provisional(row);
+        b.truncate(6);
+        b.append_provisional(row);
+        b.append_provisional(row);
+        b.commit(8);
+        auto expected = Bytes(data.begin()+16, data.begin()+24);
+        expected.resize(16, std::byte{255});
+        check(std::ranges::equal(b.resident(right.entries[1].slot), expected), "partial CoW");
+        b.archive(0);
+        b.evict(0);
+    });
+    reader.join();
+    writer.join();
+    check(source.prefixes[0].pin.expired() && root.prefix_refs(1) == 2, "pin cleanup");
+    root.demand_fetch(0, 0);
+    check(std::ranges::equal(root.resident(0), payload.first(16)), "source restore");
+    auto stale = a.begin_load(0, 0);
+    a.trim_prefix(0);
+    check(root.prefix_refs(1) == 1 && root.prefix_refs(2) == 1, "trim leak");
+    a.fork_prefix(root, 12);
+    refuses([&] { a.archive(2); });
+    a.archive(0);
+    refuses([&] { a.archive(2); });
+    a.archive(1);
+    a.archive(2);
+    a.evict(2);
+    a.demand_fetch(2, 2);
+    check(std::ranges::equal(a.resident(2), payload.last(16)), "fork L3 restore");
+    a.evict(0);
+    auto fresh = a.begin_load(0, 0);
+    check(fresh.generation > stale.generation && !a.cancel(stale) &&
+          !a.complete(stale, payload.first(16)) && a.complete(fresh, payload.first(16)),
+          "stale completion after reattachment");
+    a.trim_prefix(0);
+    {
+        Session child;
+        child.pool.fork_prefix(root, 5);
+        check(root.prefix_refs(1) == 2, "partial fork");
+    }
+    check(root.prefix_refs(1) == 1, "session destruction leaked tail");
 }
 
 void pressure() {
@@ -193,6 +302,7 @@ void exercise(bool uma, Id width) {
 } // namespace
 
 int main() {
+    lifecycle();
     pressure();
     exercise(true, 8192);
     exercise(false, 4608);
