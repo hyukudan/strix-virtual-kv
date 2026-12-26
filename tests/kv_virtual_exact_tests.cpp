@@ -46,7 +46,9 @@ std::FILE* temporary() {
 }
 
 struct Session {
-    KvVirtualConfig config{3, 16, 3, 3, 4, false, true, 2, {}, {}};
+    explicit Session(bool automatic = false)
+        : config{3, 16, 3, 3, 4, false, true, 2, {}, {}, automatic} {}
+    KvVirtualConfig config;
     std::byte ring[48]{}, hot[48]{}, dma[32]{}, host[32]{};
     KvDirEntry entries[3]{};
     KvPrefixSlot prefixes[3]{};
@@ -57,6 +59,59 @@ struct Session {
     KvBlockDirectory pool{config, {ring, hot, entries, owners, mailbox, misses, slots,
                                    dma, host, prefixes}, &file};
 };
+
+void spill_policy() {
+    KvVirtualConfig config{3, 1U << 29, 1, 1, 1, true, true, 2, {}, {}};
+    check(config.set_kv_ram_gib(1).bytes == 0 && !config.host_slots, "UMA budget");
+    config.uma = false;
+    check(config.set_kv_ram_gib(1).bytes == (1ULL << 30) && config.host_slots == 2,
+          "discrete budget");
+    check(kv_ram_budget(UINT64_MAX, false, 16, 3).slots == 3, "budget saturation");
+
+    // Same two-slot geometry with small payloads for real file transfers.
+    for (bool shared : {false, true}) {
+        Session root(true), child;
+        auto& pool = root.pool;
+        Bytes data(48);
+        for (Id i = 0; i < data.size(); ++i) data[i] = std::byte(i * 73U);
+        for (Id i = 0; i < 12; ++i) pool.append_provisional(std::span(data).subspan(i * 4, 4));
+        pool.commit(11);
+        pool.archive(0);
+        pool.archive(1);
+        refuses([&] { pool.archive(2); });
+        check(pool.ram_stats().skipped_speculative == 1 && !pool.ram_stats().l2_to_l3_spills,
+              "speculative spill or early overflow");
+        pool.commit(12);
+        if (shared) child.pool.fork_prefix(pool, 4);
+        pool.evict(0);
+        pool.evict(1);
+        auto fetch = [&](Id id) {
+            pool.demand_fetch(id, 1);
+            check(std::ranges::equal(pool.resident(1), std::span(data).subspan(id * 16, 16)),
+                  "inexact RAM tier fetch");
+            pool.evict(id);
+        };
+        // Block 1 is hotter even though block 0 was accessed more recently.
+        if (!shared) {
+            for (int i = 0; i < 5; ++i) fetch(1);
+            fetch(0);
+        }
+        pool.archive(2);
+        pool.evict(2);
+        check(pool.ram_stats().l2_to_l3_spills == 1, "missing overflow");
+        if (!shared) {
+            // Warm both slots. A one-off read must leave both in RAM.
+            for (int i = 0; i < 20; ++i) fetch(i < 16 ? 1 : 2);
+            fetch(0);
+            check(!pool.ram_stats().l3_to_l2_reloads, "warm cache thrashed");
+        }
+        fetch(shared ? 1 : 0);
+        const auto stats = pool.ram_stats();
+        check(stats.l2_hits == (shared ? 0U : 26U) && stats.l2_misses == (shared ? 1U : 2U) &&
+              stats.l3_to_l2_reloads == 1 && stats.reload_bytes == 16 &&
+              stats.spill_bytes == 32, "wrong spill victim or telemetry");
+    }
+}
 
 void lifecycle() {
     Session source, left, right;
@@ -302,6 +357,7 @@ void exercise(bool uma, Id width) {
 } // namespace
 
 int main() {
+    spill_policy();
     lifecycle();
     pressure();
     exercise(true, 8192);
