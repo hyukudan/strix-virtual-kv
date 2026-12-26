@@ -42,6 +42,16 @@ void geometry() {
     check(tight.reads.size() == 2 && tight.physical_bytes == 12288 && tight.logical_bytes == 12288);
     auto loose = plan_extents(sparse, 4096, 1.4);
     check(loose.reads.size() == 1 && loose.reads.front().offset == 0 && loose.physical_bytes == 16384);
+    const std::uint64_t gap[]{0, 3};
+    check(plan_extents(gap, 4608, 1.24).reads.size() == 2);
+    check(plan_extents(gap, 4608, 1.25).physical_bytes == 20480);
+    const auto capped = plan_extents(boundary, 4608, 2, 36864, 4096);
+    check(capped.reads.size() == 2 && capped.reads[0].offset == 32768 && capped.reads[1].offset == 40960);
+    check(map_block(8, 4608, 4096).extent_offset == 40960);
+    check(plan_extents(ids, 8192, 1, 16384).reads.size() == 4);
+    rejects([&] { plan_extents(ids, 4608, 1, 8192); });
+    rejects([&] { plan_extents(ids, 8192, 1, 8192, 1); });
+    rejects([&] { map_block(0, 8192, UINT64_MAX - 4095); });
     rejects([] { map_block(UINT64_MAX, 4608); });
     rejects([] { map_block(0, 512); });
     rejects([&] { plan_extents(ids, 4608, 0.9); });
@@ -63,12 +73,15 @@ void arbitration() {
     queue.complete(0);
     rejects([&] { queue.complete(0); });
     check(queue.dispatch().value().id == 1);
-    check(queue.dispatch().value().id == 2);
+    check(!queue.dispatch()); // reserve a demand slot
     queue.complete(1);
+    check(queue.dispatch().value().id == 2);
+    check(!queue.dispatch(true));
+    queue.complete(2);
     queue.enqueue({4, IoStream::Engram, IoPriority::P2, 4096});
     check(queue.dispatch(true).value().id == 3);
     check(!queue.dispatch());
-    queue.complete(2);
+    queue.complete(3);
     check(queue.dispatch().value().id == 4);
     rejects([&] { queue.enqueue({5, IoStream::KV, IoPriority::P0, 12289}); });
 }
@@ -86,9 +99,11 @@ void fairness() {
         if (i + 1 < IoArbiter::aging_interval) queue.complete(10 + i);
     }
     queue.enqueue({5, IoStream::KV, IoPriority::P0, 4096});
-    check(!queue.dispatch()); // reserve the whole budget for aged archival
+    check(queue.dispatch(true).value().id == 5);
+    queue.complete(5);
     queue.complete(9 + IoArbiter::aging_interval);
-    for (auto id : {3U, 4U, 5U}) {
+    queue.enqueue({6, IoStream::KV, IoPriority::P0, 4096});
+    for (auto id : {6U, 3U, 4U}) {
         check(queue.dispatch().value().id == id);
         queue.complete(id);
     }
@@ -96,6 +111,43 @@ void fairness() {
     check(!queue.dispatch() && stats.aged == 2 && stats.cancelled == 1 && stats.expired == 1);
     check(stats.issued_bytes == stats.completed_bytes && stats.peak_bytes == 8192);
     check(stats.completed_bytes[2] == 4096 && stats.completed_bytes[3] == 8192);
+}
+
+void demand() {
+    IoArbiter queue(4, 16384);
+    queue.enqueue({1, IoStream::KV, IoPriority::P2, 12288});
+    queue.enqueue({2, IoStream::KV, IoPriority::P3, 4096});
+    check(queue.dispatch().value().id == 1 && !queue.dispatch());
+    queue.enqueue({3, IoStream::KV, IoPriority::P0, 8192});
+    check(queue.promote(2, IoPriority::P0));
+    rejects([&] { queue.enqueue({2, IoStream::KV, IoPriority::P0, 1}); });
+    auto promoted = queue.dispatch().value();
+    check(promoted.id == 2 && promoted.priority == IoPriority::P0 && !queue.promote(2));
+    queue.complete(2);
+    check(queue.stats().completed_bytes[3] == 4096 && !queue.dispatch());
+    queue.complete(1);
+    check(queue.dispatch().value().id == 3);
+    queue.complete(3);
+    for (unsigned i = 0; i < 10000; ++i)
+        queue.enqueue({i, IoStream::KV, IoPriority::P3, 1});
+    for (unsigned i = 10000; i > 0; --i)
+        check(queue.cancel(i - 1));
+}
+
+void checksum() {
+    std::mt19937 rng(123);
+    std::vector<std::byte> bytes(36866);
+    for (auto &b : bytes) b = static_cast<std::byte>(rng() & 255U);
+    for (auto n : {0U, 7U, 8U, 767U, 768U, 769U, 1536U, 8192U, 36864U, 36865U}) {
+        auto data = std::span(bytes).subspan(1, n);
+        auto crc = UINT32_MAX;
+        for (auto b : data) {
+            crc ^= std::to_integer<unsigned>(b);
+            for (int i = 0; i < 8; ++i)
+                crc = (crc >> 1) ^ ((crc & 1U) ? 0x82f63b78U : 0U);
+        }
+        check(extent_crc32c(data) == ~crc);
+    }
 }
 
 void retries() {
@@ -116,7 +168,7 @@ void retries() {
 void batches(const std::filesystem::path &path, bool direct) {
     constexpr char digits[] = "123456789";
     check(extent_crc32c(std::as_bytes(std::span(digits, 9))) == 0xe3069283U);
-    ExtentIo io(path, 36864, direct);
+    ExtentIo io(path, 36864, direct, false, 2);
     std::vector<std::byte> a(8192, std::byte{1}), b(36864, std::byte{2}), c(8192, std::byte{3});
     auto x = a, y = b, z = c;
     x.front() = y.back() = z.front() = std::byte{};
@@ -140,8 +192,28 @@ void batches(const std::filesystem::path &path, bool direct) {
     check(reinterpret_cast<std::uintptr_t>(data.data()) % extent_page == 0 && data.back() == c.back());
     io.finish_copy(last);
 }
+void completions(const std::filesystem::path &path) {
+    rejects([&] { ExtentIo bad(path, 4096, false, false, 0); });
+    rejects([&] { ExtentIo bad(path, 4096, false, false, 65); });
+    ExtentIo io(path, 4096, false, false, 64);
+    std::array<std::byte, 4096> page{};
+    check(io.wait(io.write(0, page, 0)));
+    check(!io.poll());
+    rejects([&] { io.wait_any(); });
+    const auto wrong = extent_crc32c(page) ^ 1U;
+    for (unsigned i = 0; i < 64; ++i)
+        io.read({0, 4096}, i, wrong);
+    check(io.stats().high_water == 64);
+    while (io.stats().active) {
+        const auto ticket = io.wait_any();
+        io.cancel(ticket.generation);
+        check(!io.wait(ticket));
+    }
+    check(!io.poll() && !io.stats().failed && io.stats().cancelled == 64);
+}
+
 void roundtrip(const std::filesystem::path &path, bool direct) {
-    ExtentIo io(path, 36864, direct);
+    ExtentIo io(path, 36864, direct, false, 2);
     check(io.stats().direct_requested == direct);
     check(io.stats().direct == direct && !io.stats().direct_fallback);
     std::vector<std::byte> bytes(36864);
@@ -195,10 +267,14 @@ int main() try {
     geometry();
     arbitration();
     fairness();
+    demand();
+    checksum();
     retries();
     namespace fs = std::filesystem;
     const auto dir = fs::temp_directory_path() / ("extent-" + std::to_string(std::random_device{}()));
     if (!fs::create_directory(dir)) throw std::runtime_error("temporary directory collision");
+    completions(dir / "pool");
+    fs::remove(dir / "pool");
     for (bool direct : {false, true}) {
         batches(dir / "batch", direct);
         fs::remove(dir / "batch");
