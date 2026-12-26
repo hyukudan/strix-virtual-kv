@@ -1,4 +1,6 @@
 #pragma once
+#include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <list>
@@ -12,6 +14,13 @@ struct IoRequest {
     IoStream stream;
     IoPriority priority;
     std::uint64_t bytes;
+    std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
+};
+
+struct IoArbiterStats {
+    // Indexed by original priority, including promoted requests.
+    std::array<std::uint64_t, 4> issued_bytes{}, completed_bytes{}, in_flight_bytes{};
+    std::uint64_t peak_bytes = 0, credit_stalls = 0, aged = 0, expired = 0, cancelled = 0;
 };
 
 // One scheduler owns the shared in-flight credits. Return credits only
@@ -19,6 +28,10 @@ struct IoRequest {
 class IoArbiter {
   public:
     IoArbiter(std::size_t queue_depth, std::uint64_t byte_credit);
+    // After this many successful dispatches P2/P3 take precedence in FIFO order.
+    static constexpr std::uint64_t aging_interval = 32;
+    IoArbiterStats stats() const { return stats_; }
+    bool cancel(std::uint64_t id); // pending only
     void enqueue(IoRequest);
     std::optional<IoRequest> dispatch(bool arena_backpressure = false);
     void complete(std::uint64_t id);
@@ -26,6 +39,14 @@ class IoArbiter {
   private:
     std::size_t depth_;
     std::uint64_t limit_, available_;
-    std::list<IoRequest> pending_, active_;
+    struct Job {
+        IoRequest request;
+        std::uint64_t sequence, enqueued_at;
+    };
+    // Separate KV archival so backpressure promotion only examines queue heads.
+    std::array<std::list<Job>, 5> pending_;
+    std::list<Job> active_;
+    std::uint64_t sequence_ = 0, issued_ = 0;
+    IoArbiterStats stats_;
 };
 } // namespace strix::tier

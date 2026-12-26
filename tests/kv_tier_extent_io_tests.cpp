@@ -33,6 +33,9 @@ void geometry() {
         check(single.reads.front().offset == 36864 + i * 4096 && single.physical_bytes == 8192);
     }
     auto packed = plan_extents(ids, 4608);
+    const std::uint64_t boundary[]{7, 8};
+    auto crossing = plan_extents(boundary, 4608);
+    check(crossing.reads.size() == 1 && crossing.reads.front().offset == 28672 && crossing.physical_bytes == 16384);
     check(packed.reads.size() == 1 && packed.logical_bytes == 36864 && packed.physical_bytes == 36864);
     const std::uint64_t sparse[]{3, 0, 3, 1};
     auto tight = plan_extents(sparse, 4096, 1.3);
@@ -56,6 +59,7 @@ void arbitration() {
     rejects([&] { queue.enqueue({0, IoStream::TierStream, IoPriority::P0, 1}); });
     check(queue.dispatch(true).value().id == 0);
     check(!queue.dispatch());
+    check(queue.stats().credit_stalls == 1 && queue.stats().in_flight_bytes[0] == 8192);
     queue.complete(0);
     rejects([&] { queue.complete(0); });
     check(queue.dispatch().value().id == 1);
@@ -68,10 +72,78 @@ void arbitration() {
     check(queue.dispatch().value().id == 4);
     rejects([&] { queue.enqueue({5, IoStream::KV, IoPriority::P0, 12289}); });
 }
+void fairness() {
+    IoArbiter queue(2, 8192);
+    queue.enqueue({1, IoStream::KV, IoPriority::P2, 8192, std::chrono::steady_clock::time_point::min()});
+    queue.enqueue({2, IoStream::KV, IoPriority::P2, 8192});
+    check(queue.cancel(2) && !queue.cancel(2));
+    queue.enqueue({3, IoStream::KV, IoPriority::P3, 8192});
+    queue.enqueue({4, IoStream::KV, IoPriority::P2, 4096});
+    for (std::uint64_t i = 0; i < IoArbiter::aging_interval; ++i) {
+        queue.enqueue({10 + i, IoStream::KV, IoPriority::P0, 4096});
+        check(queue.dispatch().value().id == 10 + i);
+        check(!queue.cancel(10 + i));
+        if (i + 1 < IoArbiter::aging_interval) queue.complete(10 + i);
+    }
+    queue.enqueue({5, IoStream::KV, IoPriority::P0, 4096});
+    check(!queue.dispatch()); // reserve the whole budget for aged archival
+    queue.complete(9 + IoArbiter::aging_interval);
+    for (auto id : {3U, 4U, 5U}) {
+        check(queue.dispatch().value().id == id);
+        queue.complete(id);
+    }
+    auto stats = queue.stats();
+    check(!queue.dispatch() && stats.aged == 2 && stats.cancelled == 1 && stats.expired == 1);
+    check(stats.issued_bytes == stats.completed_bytes && stats.peak_bytes == 8192);
+    check(stats.completed_bytes[2] == 4096 && stats.completed_bytes[3] == 8192);
+}
+
+void retries() {
+    for (bool direct : {false, true}) {
+        std::size_t position = 0;
+        detail::transfer_all(36864, direct, [&](std::size_t offset, std::size_t remaining) {
+            check(position == offset && remaining == 36864 - position);
+            const auto chunk = std::min<std::size_t>(remaining, direct ? 4096 : 997);
+            position += chunk;
+            return chunk;
+        });
+        check(position == 36864);
+    }
+    for (auto bad : {0U, 1U, 8192U})
+        rejects([&] { detail::transfer_all(8192, true, [&](auto pos, auto) { return pos ? bad : 4096U; }); });
+}
+
+void batches(const std::filesystem::path &path, bool direct) {
+    constexpr char digits[] = "123456789";
+    check(extent_crc32c(std::as_bytes(std::span(digits, 9))) == 0xe3069283U);
+    ExtentIo io(path, 36864, direct);
+    std::vector<std::byte> a(8192, std::byte{1}), b(36864, std::byte{2}), c(8192, std::byte{3});
+    auto x = a, y = b, z = c;
+    x.front() = y.back() = z.front() = std::byte{};
+    const ExtentWrite writes[]{{0, a}, {8192, b}, {45056, c}};
+    const ExtentRead reads[]{{0, x, extent_crc32c(a)}, {8192, y, extent_crc32c(b)}, {45056, z, extent_crc32c(c)}};
+    io.write_batch(writes);
+    io.read_batch(reads);
+    check(x == a && y == b && z == c && io.stats().hits == 6 && io.stats().high_water == 2);
+    b.back() ^= std::byte{1};
+    check(io.wait(io.write(8192, b, 7)));
+    rejects([&] { io.read_batch(reads); });
+    check(io.stats().failed == 1 && !io.stats().active && y.back() != b.back());
+    auto partial = io.read({49152, 8192}, 8); // last page followed by EOF
+    io.cancel(8);
+    rejects([&] { io.wait(partial); });
+    check(io.stats().failed == 2 && !io.stats().active);
+    rejects([&] { io.read({UINT64_MAX - 4095, 4096}, 9); });
+    auto last = io.read({49152, 4096}, 10);
+    check(io.wait(last));
+    auto data = io.begin_copy(last);
+    check(reinterpret_cast<std::uintptr_t>(data.data()) % extent_page == 0 && data.back() == c.back());
+    io.finish_copy(last);
+}
 void roundtrip(const std::filesystem::path &path, bool direct) {
     ExtentIo io(path, 36864, direct);
     check(io.stats().direct_requested == direct);
-    check(direct ? io.stats().direct || io.stats().direct_fallback : !io.stats().direct);
+    check(io.stats().direct == direct && !io.stats().direct_fallback);
     std::vector<std::byte> bytes(36864);
     for (std::size_t i = 0; i < bytes.size(); ++i)
         bytes[i] = static_cast<std::byte>((i ^ (i >> 9)) & 255);
@@ -112,6 +184,7 @@ void roundtrip(const std::filesystem::path &path, bool direct) {
     auto eof = io.read({73728, 4096}, 6);
     rejects([&] { io.wait(eof); });
     auto stats = io.stats();
+    check(stats.hits == 10 && stats.misses == 1 && !stats.active && stats.high_water == 2);
     check(stats.failed == 1 && stats.cancelled == 5 && stats.written_bytes == 49152 && stats.read_bytes == 73728);
     check(io.state(eof.slot) == SlabState::FREE);
     std::cout << "direct=" << stats.direct << " fallback=" << stats.direct_fallback.value() << " uring=" << stats.uring
@@ -121,10 +194,14 @@ void roundtrip(const std::filesystem::path &path, bool direct) {
 int main() try {
     geometry();
     arbitration();
+    fairness();
+    retries();
     namespace fs = std::filesystem;
     const auto dir = fs::temp_directory_path() / ("extent-" + std::to_string(std::random_device{}()));
     if (!fs::create_directory(dir)) throw std::runtime_error("temporary directory collision");
     for (bool direct : {false, true}) {
+        batches(dir / "batch", direct);
+        fs::remove(dir / "batch");
         roundtrip(dir / "records", direct);
         fs::remove(dir / "records");
     }

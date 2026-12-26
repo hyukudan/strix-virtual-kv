@@ -3,7 +3,9 @@
 #include <array>
 #include <cmath>
 #include <cstring>
-#include <future>
+#include <exception>
+#include <semaphore>
+#include <thread>
 #include <limits>
 #include <stdexcept>
 #ifdef _WIN32
@@ -79,13 +81,22 @@ std::error_code os_error() {
 #endif
 }
 
+constexpr std::size_t slab_count = 2;
 struct Slab {
     std::byte *data = nullptr;
     std::size_t capacity = 0, length = 0;
     SlabState state = SlabState::FREE;
     ExtentTicket ticket{};
     bool cancelled = false, writing = false, locked = false;
-    std::future<void> task;
+    std::uint64_t offset = 0;
+    std::optional<std::uint32_t> expected_crc;
+    std::exception_ptr error;
+    std::binary_semaphore start{0}, finished{0};
+    std::thread worker;
+    bool stop = false;
+#ifdef _WIN32
+    HANDLE event = nullptr;
+#endif
 #ifdef STRIX_HAVE_LIBURING
     io_uring ring{};
     bool initialized = false, broken = false;
@@ -96,6 +107,8 @@ struct Slab {
         void *mem = VirtualAlloc(nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         if (!mem) throw std::system_error(os_error(), "extent slab alloc");
         data = static_cast<std::byte *>(mem);
+        event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!event) throw std::system_error(os_error(), "extent event");
         if (VirtualLock(data, bytes)) {
             locked = true;
         } else if (!receipt.pin_fallback) {
@@ -114,11 +127,20 @@ struct Slab {
         capacity = bytes;
     }
     ~Slab() {
-        if (task.valid()) task.wait();
+        if (worker.joinable()) {
+            // A submitted job may still be consuming the start signal.
+            if (state == SlabState::IO_ACTIVE) finished.acquire();
+            stop = true;
+            start.release();
+            worker.join();
+        }
+#ifdef _WIN32
+        if (event) CloseHandle(event);
+#endif
 #ifdef STRIX_HAVE_LIBURING
         if (initialized) io_uring_queue_exit(&ring);
 #endif
-        if (data && capacity) {
+        if (data) {
 #ifdef _WIN32
             if (locked) VirtualUnlock(data, capacity);
             VirtualFree(data, 0, MEM_RELEASE);
@@ -131,39 +153,36 @@ struct Slab {
 };
 
 struct File {
+    bool direct_mode = false;
 #ifdef _WIN32
     HANDLE handle = INVALID_HANDLE_VALUE;
     ~File() {
         if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
     }
     bool open(const std::filesystem::path &path, bool direct, bool read_only) {
+        direct_mode = direct;
         handle = CreateFileW(path.c_str(), GENERIC_READ | (read_only ? 0U : GENERIC_WRITE), FILE_SHARE_READ, nullptr,
                              read_only ? OPEN_EXISTING : OPEN_ALWAYS,
                              FILE_FLAG_OVERLAPPED | (direct ? FILE_FLAG_NO_BUFFERING : 0U), nullptr);
         return handle != INVALID_HANDLE_VALUE;
     }
     void transfer(Slab &slab, std::uint64_t offset) const {
-        OVERLAPPED op{};
-        op.Offset = static_cast<DWORD>(offset);
-        op.OffsetHigh = static_cast<DWORD>(offset >> 32);
-        op.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (!op.hEvent) throw std::system_error(os_error(), "extent event");
-        const auto bytes = static_cast<DWORD>(slab.length);
-        DWORD done = 0;
-        const BOOL ok = slab.writing ? WriteFile(handle, slab.data, bytes, nullptr, &op)
-                                     : ReadFile(handle, slab.data, bytes, nullptr, &op);
-        std::error_code error;
-        if (!ok && GetLastError() != ERROR_IO_PENDING)
-            error = os_error();
-        else if (!GetOverlappedResult(handle, &op, &done, TRUE))
-            error = os_error();
-        CloseHandle(op.hEvent);
-        if (error) throw std::system_error(error, "extent transfer");
-        if (done != bytes) throw std::runtime_error("short extent transfer");
+        detail::transfer_all(slab.length, direct_mode, [&](std::size_t total, std::size_t remaining) {
+            OVERLAPPED op{};
+            op.Offset = static_cast<DWORD>(offset + total);
+            op.OffsetHigh = static_cast<DWORD>((offset + total) >> 32);
+            op.hEvent = slab.event;
+            const auto bytes = static_cast<DWORD>(remaining);
+            DWORD done = 0;
+            const BOOL ok = slab.writing ? WriteFile(handle, slab.data + total, bytes, nullptr, &op)
+                                         : ReadFile(handle, slab.data + total, bytes, nullptr, &op);
+            if ((!ok && GetLastError() != ERROR_IO_PENDING) || !GetOverlappedResult(handle, &op, &done, TRUE))
+                throw std::system_error(os_error(), "extent transfer");
+            return done;
+        });
     }
 #else
     int fd = -1;
-    bool direct_mode = false;
     ~File() {
         if (fd >= 0) close(fd);
     }
@@ -171,13 +190,16 @@ struct File {
         int flags = read_only ? O_RDONLY : O_RDWR | O_CREAT;
 #ifdef O_DIRECT
         if (direct) flags |= O_DIRECT;
-#else
+#elif !defined(F_NOCACHE)
         if (direct) {
             errno = ENOTSUP;
             return false;
         }
 #endif
         fd = ::open(path.c_str(), flags | O_CLOEXEC, 0600);
+#if defined(F_NOCACHE) && !defined(O_DIRECT)
+        if (fd >= 0 && direct && fcntl(fd, F_NOCACHE, 1) == -1) return false;
+#endif
         if (fd >= 0) direct_mode = direct;
         return fd >= 0;
     }
@@ -185,9 +207,7 @@ struct File {
         if (offset > static_cast<std::uint64_t>(std::numeric_limits<off_t>::max()) ||
             slab.length > static_cast<std::uint64_t>(std::numeric_limits<off_t>::max()) - offset)
             throw std::overflow_error("extent offset");
-        std::size_t total = 0;
-        while (total < slab.length) {
-            const std::size_t remaining = slab.length - total;
+        detail::transfer_all(slab.length, direct_mode, [&](std::size_t total, std::size_t remaining) {
             const std::uint64_t cur_offset = offset + total;
             std::byte *cur_ptr = slab.data + total;
             ssize_t done = 0;
@@ -228,28 +248,44 @@ struct File {
                 } while (done < 0 && errno == EINTR);
                 if (done < 0) throw std::system_error(os_error(), "extent transfer");
             }
-            if (done == 0 || (direct_mode && (static_cast<std::size_t>(done) % extent_page != 0)))
-                throw std::runtime_error("short extent transfer");
-            total += static_cast<std::size_t>(done);
-        }
+            return static_cast<std::size_t>(done);
+        });
     }
 #endif
 };
 } // namespace
+
+std::uint32_t extent_crc32c(std::span<const std::byte> data) noexcept {
+    static constexpr auto table = [] {
+        std::array<std::uint32_t, 256> entries{};
+        for (std::uint32_t i = 0; i < entries.size(); ++i) {
+            auto value = i;
+            for (int bit = 0; bit < 8; ++bit)
+                value = (value >> 1) ^ ((value & 1U) ? 0x82f63b78U : 0U);
+            entries[i] = value;
+        }
+        return entries;
+    }();
+    auto crc = UINT32_MAX;
+    for (auto byte : data)
+        crc = table[(crc ^ std::to_integer<unsigned>(byte)) & 255U] ^ (crc >> 8);
+    return ~crc;
+}
 
 struct ExtentIo::Impl {
     File file;
     ExtentStats receipt;
     std::uint64_t serial = 0;
     bool read_only = false;
-    std::array<Slab, 2> slabs;
+    std::array<Slab, slab_count> slabs;
 
     Slab &require(ExtentTicket ticket, SlabState expected) {
         auto &slab = slabs.at(ticket.slot);
         if (slab.ticket != ticket || slab.state != expected) throw std::logic_error("invalid extent ticket or state");
         return slab;
     }
-    ExtentTicket submit(ExtentRange range, std::uint32_t generation, const std::byte *input) {
+    ExtentTicket submit(ExtentRange range, std::uint32_t generation, const std::byte *input,
+                        std::optional<std::uint32_t> crc = {}) {
         if (!range.length || range.length > slabs.front().capacity || range.length % extent_page ||
             range.offset % extent_page || range.offset > INT64_MAX - range.length)
             throw std::invalid_argument("invalid extent range or slab capacity");
@@ -261,10 +297,15 @@ struct ExtentIo::Impl {
             slab.writing = input != nullptr;
             slab.cancelled = false;
             if (input) std::memcpy(slab.data, input, slab.length);
-            slab.task = std::async(std::launch::async, [this, &slab, range] { file.transfer(slab, range.offset); });
+            slab.offset = range.offset;
+            slab.expected_crc = crc;
+            ++receipt.hits;
+            receipt.high_water = std::max(receipt.high_water, ++receipt.active);
+            slab.start.release();
             slab.state = SlabState::IO_ACTIVE;
             return slab.ticket;
         }
+        ++receipt.misses;
         throw std::runtime_error("no free extent slab");
     }
 };
@@ -279,12 +320,9 @@ ExtentIo::ExtentIo(const std::filesystem::path &path, std::size_t slab_bytes, bo
         slab.allocate(slab_bytes, stats);
     stats.pinned = !stats.pin_fallback;
     stats.direct_requested = direct;
-    if (direct) {
-        stats.direct = impl_->file.open(path, true, read_only);
-        if (!stats.direct) stats.direct_fallback = os_error();
-    }
-    if (!stats.direct && !impl_->file.open(path, false, read_only))
-        throw std::system_error(os_error(), "open extent file");
+    if (!impl_->file.open(path, direct, read_only))
+        throw std::system_error(os_error(), direct ? "open direct extent file" : "open extent file");
+    stats.direct = direct;
 #ifdef STRIX_HAVE_LIBURING
     for (auto &slab : impl_->slabs) {
         const int rc = io_uring_queue_init(1, &slab.ring, 0);
@@ -302,39 +340,97 @@ ExtentIo::ExtentIo(const std::filesystem::path &path, std::size_t slab_bytes, bo
 #elif defined(__linux__)
     stats.uring_fallback = std::make_error_code(std::errc::not_supported);
 #endif
-}
-ExtentIo::~ExtentIo() {
     for (auto &slab : impl_->slabs) {
-        if (slab.task.valid()) slab.task.wait();
+        slab.worker = std::thread([&slab, &file = impl_->file] {
+            for (;;) {
+                slab.start.acquire();
+                if (slab.stop) return;
+                try {
+                    file.transfer(slab, slab.offset);
+                    if (slab.expected_crc && extent_crc32c({slab.data, slab.length}) != *slab.expected_crc)
+                        throw std::runtime_error("extent CRC-32C mismatch");
+                } catch (...) {
+                    slab.error = std::current_exception();
+                }
+                slab.finished.release();
+            }
+        });
     }
 }
-ExtentTicket ExtentIo::read(ExtentRange range, std::uint32_t generation) {
-    return impl_->submit(range, generation, nullptr);
+ExtentIo::~ExtentIo() = default;
+ExtentTicket ExtentIo::read(ExtentRange range, std::uint32_t generation, std::optional<std::uint32_t> crc) {
+    return impl_->submit(range, generation, nullptr, crc);
 }
 ExtentTicket ExtentIo::write(std::uint64_t offset, std::span<const std::byte> data, std::uint32_t generation) {
     if (impl_->read_only) throw std::logic_error("read-only extent file");
     return impl_->submit({offset, data.size()}, generation, data.data());
+}
+namespace {
+template <class Submit, class Consume>
+void run_batch(ExtentIo &io, std::size_t count, Submit submit, Consume consume) {
+    if (io.stats().active) throw std::logic_error("extent batch requires idle pool");
+    std::array<ExtentTicket, slab_count> tickets{};
+    std::size_t issued = 0, drained = 0;
+    std::exception_ptr failure;
+    while (drained < issued || (!failure && issued < count)) {
+        try {
+            if (!failure && issued < count && issued - drained < tickets.size()) {
+                tickets[issued % tickets.size()] = submit(issued);
+                ++issued;
+            } else {
+                const auto index = drained++;
+                const auto ticket = tickets[index % tickets.size()];
+                io.wait(ticket);
+                consume(index, ticket);
+            }
+        } catch (...) {
+            if (!failure) failure = std::current_exception();
+        }
+    }
+    if (failure) std::rethrow_exception(failure);
+}
+} // namespace
+
+void ExtentIo::read_batch(std::span<const ExtentRead> jobs) {
+    run_batch(*this, jobs.size(), [&](std::size_t i) {
+        return read({jobs[i].offset, jobs[i].output.size()}, 0, jobs[i].expected_crc);
+    }, [&](std::size_t i, ExtentTicket ticket) {
+        auto data = begin_copy(ticket);
+        std::memcpy(jobs[i].output.data(), data.data(), data.size());
+        finish_copy(ticket);
+    });
+}
+void ExtentIo::write_batch(std::span<const ExtentWrite> jobs) {
+    run_batch(*this, jobs.size(), [&](std::size_t i) {
+        return write(jobs[i].offset, jobs[i].input, 0);
+    }, [](std::size_t, ExtentTicket) {});
 }
 void ExtentIo::cancel(std::uint32_t generation) {
     for (auto &slab : impl_->slabs) {
         if (slab.state == SlabState::FREE || slab.ticket.generation != generation || slab.cancelled) continue;
         slab.cancelled = true;
         ++impl_->receipt.cancelled;
-        if (slab.state == SlabState::READY) slab.state = SlabState::FREE;
+        if (slab.state == SlabState::READY) {
+            slab.state = SlabState::FREE;
+            --impl_->receipt.active;
+        }
     }
 }
 bool ExtentIo::wait(ExtentTicket ticket) {
     auto &slab = impl_->require(ticket, SlabState::IO_ACTIVE);
     auto &stats = impl_->receipt;
-    try {
-        slab.task.get();
-    } catch (...) {
+    slab.finished.acquire();
+    if (slab.error) {
         ++stats.failed;
+        --stats.active;
         slab.state = SlabState::FREE;
-        throw;
+        auto error = std::move(slab.error);
+        slab.error = nullptr;
+        std::rethrow_exception(error);
     }
     (slab.writing ? stats.written_bytes : stats.read_bytes) += slab.length;
     slab.state = slab.cancelled || slab.writing ? SlabState::FREE : SlabState::READY;
+    if (slab.state == SlabState::FREE) --stats.active;
     return !slab.cancelled;
 }
 std::span<const std::byte> ExtentIo::begin_copy(ExtentTicket ticket) {
@@ -344,6 +440,7 @@ std::span<const std::byte> ExtentIo::begin_copy(ExtentTicket ticket) {
 }
 void ExtentIo::finish_copy(ExtentTicket ticket) {
     impl_->require(ticket, SlabState::GPU_COPY_ACTIVE).state = SlabState::FREE;
+    --impl_->receipt.active;
 }
 SlabState ExtentIo::state(std::size_t slot) const { return impl_->slabs.at(slot).state; }
 ExtentStats ExtentIo::stats() const { return impl_->receipt; }
